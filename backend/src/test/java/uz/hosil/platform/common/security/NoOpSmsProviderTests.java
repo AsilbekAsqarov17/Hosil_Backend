@@ -3,6 +3,9 @@ package uz.hosil.platform.common.security;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.ComponentScan;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.FilterType;
 import org.springframework.mock.env.MockEnvironment;
 import uz.hosil.platform.logistics.service.MockSandboxLeasingPartnerGateway;
 import uz.hosil.platform.marketplace.service.MockSandboxPaymentGateway;
@@ -23,6 +26,25 @@ class NoOpSmsProviderTests {
             assertThrows(IllegalStateException.class, () -> new NoOpSmsProvider(environment));
         }
         assertDoesNotThrow(() -> new NoOpSmsProvider(new MockEnvironment()));
+    }
+
+    /** Scans like the real application, which is where a self-cancelling condition would show up. */
+    @Configuration
+    @ComponentScan(basePackageClasses = OtpDeliveryConfiguration.class, useDefaultFilters = false,
+            includeFilters = @ComponentScan.Filter(type = FilterType.ASSIGNABLE_TYPE,
+                    classes = {OtpDeliveryConfiguration.class, NoOpSmsProvider.class}))
+    static class ScannedApplication {
+    }
+
+    @Test
+    @DisplayName("Fallback adapter exists without a real provider and blocks production")
+    void fallbackRegistration() {
+        ApplicationContextRunner runner = new ApplicationContextRunner().withUserConfiguration(ScannedApplication.class);
+
+        runner.run(context -> assertThat(context).hasSingleBean(OtpDeliveryPort.class));
+        runner.withPropertyValues("spring.profiles.active=prod")
+                .run(context -> assertThat(context).getFailure().rootCause()
+                        .hasMessageContaining("HOSIL_OTP_DELIVERY_PROVIDER"));
     }
 
     @Test
