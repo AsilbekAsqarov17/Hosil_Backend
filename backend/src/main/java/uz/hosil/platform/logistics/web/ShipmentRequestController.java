@@ -59,6 +59,7 @@ public class ShipmentRequestController {
             @RequestParam(required = false) String destinationRegion,
             @RequestParam(required = false) Boolean mineOnly,
             @RequestParam(required = false) Boolean assignedToMe,
+            @RequestParam(required = false) UUID orderId,
             @AuthenticationPrincipal UserPrincipal principal,
             @PageableDefault(size = 20) Pageable pageable
     ) {
@@ -68,6 +69,7 @@ public class ShipmentRequestController {
                 destinationRegion,
                 mineOnly,
                 assignedToMe,
+                orderId,
                 principal.userId(),
                 pageable
         );

@@ -1668,6 +1668,12 @@ paths:
           in: query
           schema:
             type: boolean
+        - name: orderId
+          in: query
+          description: Shipments of one order; only for that order's buyer or seller. Overrides the other scope filters.
+          schema:
+            type: string
+            format: uuid
         - $ref: '#/components/parameters/PageParam'
         - $ref: '#/components/parameters/SizeParam'
       responses:

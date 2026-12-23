@@ -11,7 +11,9 @@ import uz.hosil.platform.marketplace.domain.OrderEntity;
 import uz.hosil.platform.marketplace.domain.OrderItemEntity;
 import uz.hosil.platform.marketplace.repository.HarvestListingRepository;
 import uz.hosil.platform.marketplace.repository.OrderItemRepository;
+import uz.hosil.platform.marketplace.domain.SellerOfferEntity;
 import uz.hosil.platform.marketplace.repository.OrderRepository;
+import uz.hosil.platform.marketplace.repository.SellerOfferRepository;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -28,17 +30,20 @@ public class DefaultMarketplaceOrderBridge implements MarketplaceOrderBridge {
     private final OrderRepository orderRepository;
     private final OrderItemRepository orderItemRepository;
     private final HarvestListingRepository harvestListingRepository;
+    private final SellerOfferRepository sellerOfferRepository;
     private final OrderFulfilmentService orderFulfilmentService;
 
     public DefaultMarketplaceOrderBridge(
             OrderRepository orderRepository,
             OrderItemRepository orderItemRepository,
             HarvestListingRepository harvestListingRepository,
+            SellerOfferRepository sellerOfferRepository,
             OrderFulfilmentService orderFulfilmentService
     ) {
         this.orderRepository = orderRepository;
         this.orderItemRepository = orderItemRepository;
         this.harvestListingRepository = harvestListingRepository;
+        this.sellerOfferRepository = sellerOfferRepository;
         this.orderFulfilmentService = orderFulfilmentService;
     }
 
@@ -116,6 +121,14 @@ public class DefaultMarketplaceOrderBridge implements MarketplaceOrderBridge {
                     .orElse(null);
         }
 
+        // Goods bought from a seller offer are picked up where the offer is located
+        SellerOfferEntity offer = items.stream()
+                .map(OrderItemEntity::getSellerOfferId)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .flatMap(sellerOfferRepository::findById)
+                .orElse(null);
+
         return Optional.of(new LinkedOrderSummary(
                 order.getId(),
                 order.getOrderNumber(),
@@ -131,7 +144,9 @@ public class DefaultMarketplaceOrderBridge implements MarketplaceOrderBridge {
                 totalQuantity,
                 unitCode,
                 hasMixedUnits,
-                derivedWeightKg
+                derivedWeightKg,
+                offer != null ? offer.getRegion() : null,
+                offer != null ? offer.getDistrict() : null
         ));
     }
 

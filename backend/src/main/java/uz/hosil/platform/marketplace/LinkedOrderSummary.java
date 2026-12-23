@@ -22,5 +22,7 @@ public record LinkedOrderSummary(
         BigDecimal totalQuantity,
         String unitCode,
         boolean hasMixedUnits,
-        BigDecimal derivedWeightKg
+        BigDecimal derivedWeightKg,
+        String originRegion,
+        String originDistrict
 ) {}

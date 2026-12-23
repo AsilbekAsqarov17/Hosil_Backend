@@ -172,6 +172,12 @@ public class LogisticsShipmentService {
             if (destAddr == null || destAddr.isBlank()) {
                 destAddr = linkedOrder.deliveryAddress();
             }
+            if (originReg == null || originReg.isBlank()) {
+                originReg = linkedOrder.originRegion();
+            }
+            if (originDist == null || originDist.isBlank()) {
+                originDist = linkedOrder.originDistrict();
+            }
         }
 
         // 4. Linked harvest batch verification
@@ -346,12 +352,21 @@ public class LogisticsShipmentService {
             String destinationRegion,
             Boolean mineOnly,
             Boolean assignedToMe,
+            UUID orderId,
             UUID callerUserId,
             Pageable pageable
     ) {
         Specification<ShipmentRequestEntity> spec = Specification.where(null);
 
-        if (Boolean.TRUE.equals(mineOnly)) {
+        if (orderId != null) {
+            // Both sides of an order may follow its shipments, whoever requested them
+            LinkedOrderSummary order = marketplaceOrderBridge.findOrderForTransport(orderId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Linked order not found: " + orderId));
+            if (!order.buyerUserId().equals(callerUserId) && !order.sellerUserId().equals(callerUserId)) {
+                throw new AccessDeniedException("Only the order buyer or seller can list shipments for this order");
+            }
+            spec = spec.and((root, query, cb) -> cb.equal(root.get("orderId"), orderId));
+        } else if (Boolean.TRUE.equals(mineOnly)) {
             spec = spec.and((root, query, cb) -> cb.equal(root.get("requesterUserId"), callerUserId));
         } else if (Boolean.TRUE.equals(assignedToMe)) {
             spec = spec.and((root, query, cb) -> cb.equal(root.get("assignedCarrierUserId"), callerUserId));

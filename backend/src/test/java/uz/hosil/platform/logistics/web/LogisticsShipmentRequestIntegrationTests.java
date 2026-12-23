@@ -2341,6 +2341,17 @@ class LogisticsShipmentRequestIntegrationTests {
             moveShipment(shipmentId, "PICKED_UP").andExpect(status().isOk());
             assertEquals("IN_TRANSIT", orderRepository.findById(order.getId()).orElseThrow().getStatus());
 
+            // Both order participants can follow the shipment; others cannot
+            for (String token : List.of(buyerToken, sellerToken)) {
+                mockMvc.perform(get("/api/v1/logistics/shipment-requests").param("orderId", order.getId().toString())
+                                .header("Authorization", "Bearer " + token))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.content.length()").value(1))
+                        .andExpect(jsonPath("$.content[0].status").value("PICKED_UP"));
+            }
+            mockMvc.perform(get("/api/v1/logistics/shipment-requests").param("orderId", order.getId().toString())
+                    .header("Authorization", "Bearer " + thirdPartyToken)).andExpect(status().isForbidden());
+
             moveShipment(shipmentId, "IN_TRANSIT").andExpect(status().isOk());
             moveShipment(shipmentId, "DELIVERED").andExpect(status().isOk());
             // Delivery alone does not complete the order: the buyer has to confirm receipt
