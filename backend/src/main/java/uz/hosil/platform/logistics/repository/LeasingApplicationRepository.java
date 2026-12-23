@@ -22,6 +22,8 @@ public interface LeasingApplicationRepository extends JpaRepository<LeasingAppli
     @Query("SELECT a FROM LeasingApplicationEntity a WHERE a.id = :id")
     Optional<LeasingApplicationEntity> findByIdForUpdate(@Param("id") UUID id);
 
+    boolean existsByEquipmentIdAndStatusInAndIdNot(UUID equipmentId, Collection<String> statuses, UUID excludedId);
+
     Optional<LeasingApplicationEntity> findByApplicationNumber(String applicationNumber);
 
     Optional<LeasingApplicationEntity> findByApplicantUserIdAndIdempotencyKey(UUID applicantUserId, String idempotencyKey);

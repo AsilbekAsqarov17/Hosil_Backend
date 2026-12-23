@@ -2289,5 +2289,89 @@ class LogisticsShipmentRequestIntegrationTests {
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.message", containsString("An active shipment request already exists for harvest batch")));
     }
-}
 
+    private OrderEntity createOrder(String flowType, String orderStatus) {
+        return orderRepository.save(new OrderEntity(
+                UUID.randomUUID(), "ORD-FLOW-" + UUID.randomUUID().toString().substring(0, 8),
+                buyerUser.getId(), sellerUser.getId(), flowType,
+                new BigDecimal("1000000.00"), "UZS", orderStatus,
+                "HOSIL_LOGISTIKA", "Toshkent", null, null,
+                Instant.now().plus(24, ChronoUnit.HOURS), UUID.randomUUID().toString()
+        ));
+    }
+
+    private org.springframework.test.web.servlet.ResultActions moveShipment(UUID shipmentId, String target) throws Exception {
+        return mockMvc.perform(patch("/api/v1/logistics/shipment-requests/" + shipmentId + "/status")
+                .header("Authorization", "Bearer " + carrierToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(new UpdateShipmentStatusRequest(target, null))));
+    }
+
+    private org.springframework.test.web.servlet.ResultActions completeOrder(UUID orderId, String token) throws Exception {
+        return mockMvc.perform(post("/api/v1/market/orders/" + orderId + "/complete")
+                .header("Authorization", "Bearer " + token));
+    }
+
+    @Test
+    @DisplayName("Paid orders go pickup -> IN_TRANSIT -> delivered -> COMPLETED -> review, for both order flows")
+    void paidOrder_FullFulfilmentLifecycle() throws Exception {
+        for (OrderEntity order : List.of(
+                createOrder("HARVEST_PURCHASE_REQUEST", "PROCESSING"),
+                createOrder("INPUT_DIRECT_CHECKOUT", "CONFIRMED"))) {
+            Instant now = Instant.now();
+            CreateShipmentRequest req = new CreateShipmentRequest(
+                    order.getId(), null, "Yuk", new BigDecimal("500.00"), null, null, null,
+                    "Samarqand viloyati", "Jomboy", "Ombor", "Salim", "+998901110002",
+                    "Toshkent shahri", "Yunusobod", "Bozor", "Botir", "+998901110001",
+                    now.plus(1, ChronoUnit.DAYS), now.plus(2, ChronoUnit.DAYS), null, null,
+                    "flow-" + order.getId()
+            );
+            MvcResult created = mockMvc.perform(post("/api/v1/logistics/shipment-requests")
+                            .header("Authorization", "Bearer " + buyerToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(req)))
+                    .andExpect(status().isCreated())
+                    .andReturn();
+            UUID shipmentId = objectMapper.readValue(
+                    created.getResponse().getContentAsString(), ShipmentRequestDetailDto.class).id();
+            mockMvc.perform(post("/api/v1/logistics/shipment-requests/" + shipmentId + "/accept")
+                    .header("Authorization", "Bearer " + carrierToken)).andExpect(status().isOk());
+
+            moveShipment(shipmentId, "PICKUP_ARRANGED").andExpect(status().isOk());
+            moveShipment(shipmentId, "PICKED_UP").andExpect(status().isOk());
+            assertEquals("IN_TRANSIT", orderRepository.findById(order.getId()).orElseThrow().getStatus());
+
+            moveShipment(shipmentId, "IN_TRANSIT").andExpect(status().isOk());
+            moveShipment(shipmentId, "DELIVERED").andExpect(status().isOk());
+            // Delivery alone does not complete the order: the buyer has to confirm receipt
+            assertEquals("IN_TRANSIT", orderRepository.findById(order.getId()).orElseThrow().getStatus());
+
+            completeOrder(order.getId(), sellerToken).andExpect(status().isForbidden());
+            completeOrder(order.getId(), carrierToken).andExpect(status().isForbidden());
+            completeOrder(order.getId(), buyerToken).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("COMPLETED"));
+            completeOrder(order.getId(), buyerToken).andExpect(status().isOk());
+            assertNotNull(orderRepository.findById(order.getId()).orElseThrow().getCompletedAt());
+
+            mockMvc.perform(get("/api/v1/market/orders/" + order.getId() + "/history")
+                            .header("Authorization", "Bearer " + buyerToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.length()").value(2));
+
+            mockMvc.perform(post("/api/v1/orders/" + order.getId() + "/reviews")
+                            .header("Authorization", "Bearer " + buyerToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"reviewType\":\"BUYER_TO_SELLER\",\"overallRating\":5}"))
+                    .andExpect(status().is2xxSuccessful());
+        }
+    }
+
+    @Test
+    @DisplayName("Unpaid and cancelled orders cannot be completed; paid self-pickup orders can")
+    void completeOrder_RequiresPayment() throws Exception {
+        completeOrder(confirmedOrder.getId(), buyerToken).andExpect(status().isConflict());
+        completeOrder(createOrder("INPUT_DIRECT_CHECKOUT", "PENDING_PAYMENT").getId(), buyerToken).andExpect(status().isConflict());
+        completeOrder(createOrder("INPUT_DIRECT_CHECKOUT", "CANCELLED").getId(), buyerToken).andExpect(status().isConflict());
+        completeOrder(createOrder("INPUT_DIRECT_CHECKOUT", "CONFIRMED").getId(), buyerToken).andExpect(status().isOk());
+    }
+}

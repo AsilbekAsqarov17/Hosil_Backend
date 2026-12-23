@@ -670,4 +670,124 @@ class PostgresPaymentLifecycleIntegrationTests {
         OrderEntity finalOrder = orderRepository.findById(order.getId()).orElseThrow();
         assertEquals("CONFIRMED", finalOrder.getStatus());
     }
+
+    private OrderEntity createPendingInputOrder(UserEntity buyer, UserEntity seller, String amount) {
+        return orderRepository.saveAndFlush(new OrderEntity(
+                UUID.randomUUID(), "ORD-REG-" + UUID.randomUUID().toString().substring(0, 8),
+                buyer.getId(), seller.getId(), "INPUT_DIRECT_CHECKOUT",
+                new BigDecimal(amount), "UZS", "PENDING_PAYMENT",
+                "BUYER_ARRANGES", "Toshkent", null, null, Instant.now().plus(Duration.ofHours(24)), null
+        ));
+    }
+
+    private PaymentWebhookResult capture(PaymentDetailDto payment, String extraJson) {
+        String payload = String.format("{\"paymentIntentReference\":\"%s\",\"status\":\"CAPTURED\"%s}",
+                payment.paymentIntentReference(), extraJson);
+        return paymentService.processWebhook("MOCK_SANDBOX", payload, sandboxGateway.generateSignature(payload),
+                "EVT-REG-" + UUID.randomUUID());
+    }
+
+    @Test
+    @DisplayName("Scenario 11: Late capture never revives a cancelled order and is flagged for refund")
+    void testLateCaptureOnCancelledOrderRequiresRefund() {
+        UserEntity seller = createSyntheticUser("+99893111");
+        UserEntity buyer = createSyntheticUser("+99893222");
+        OrderEntity order = createPendingInputOrder(buyer, seller, "150000.00");
+        PaymentDetailDto payment = paymentService.initiatePayment(
+                new InitiatePaymentRequest(order.getId(), "MOCK_SANDBOX"), buyer.getId(), null);
+
+        OrderEntity cancelled = orderRepository.findById(order.getId()).orElseThrow();
+        cancelled.setStatus("CANCELLED");
+        orderRepository.saveAndFlush(cancelled);
+
+        PaymentWebhookResult result = capture(payment, "");
+
+        assertFalse(result.success());
+        assertEquals("REFUND_REQUIRED", result.status());
+        assertEquals("CANCELLED", orderRepository.findById(order.getId()).orElseThrow().getStatus());
+        assertEquals("REFUND_REQUIRED", paymentRepository.findById(payment.id()).orElseThrow().getStatus());
+
+        // Redelivery stays acknowledged without side effects, and the payment cannot be cancelled away
+        assertEquals("REFUND_REQUIRED", capture(payment, "").status());
+        assertThrows(BusinessConflictException.class,
+                () -> paymentService.cancelPayment(payment.id(), buyer.getId(), "x"));
+    }
+
+    @Test
+    @DisplayName("Scenario 12: Second captured payment for an already paid order is flagged for refund")
+    void testDoublePaymentRequiresRefund() {
+        UserEntity seller = createSyntheticUser("+99893333");
+        UserEntity buyer = createSyntheticUser("+99893444");
+        OrderEntity order = createPendingInputOrder(buyer, seller, "90000.00");
+        PaymentDetailDto first = paymentService.initiatePayment(
+                new InitiatePaymentRequest(order.getId(), "MOCK_SANDBOX"), buyer.getId(), null);
+        PaymentDetailDto second = paymentService.initiatePayment(
+                new InitiatePaymentRequest(order.getId(), "MOCK_SANDBOX"), buyer.getId(), null);
+
+        assertEquals("CAPTURED", capture(first, "").status());
+        assertEquals("REFUND_REQUIRED", capture(second, "").status());
+        assertEquals("CONFIRMED", orderRepository.findById(order.getId()).orElseThrow().getStatus());
+    }
+
+    @Test
+    @DisplayName("Scenario 13: Capture with a wrong amount is rejected and leaves payment and order unchanged")
+    void testCaptureAmountMismatchRejected() {
+        UserEntity seller = createSyntheticUser("+99893555");
+        UserEntity buyer = createSyntheticUser("+99893666");
+        OrderEntity order = createPendingInputOrder(buyer, seller, "200000.00");
+        PaymentDetailDto payment = paymentService.initiatePayment(
+                new InitiatePaymentRequest(order.getId(), "MOCK_SANDBOX"), buyer.getId(), null);
+
+        assertThrows(BusinessConflictException.class, () -> capture(payment, ",\"amount\":1000.00"));
+        assertThrows(BusinessConflictException.class, () -> capture(payment, ",\"amount\":200000,\"currency\":\"USD\""));
+        assertEquals("PENDING_PROVIDER", paymentRepository.findById(payment.id()).orElseThrow().getStatus());
+        assertEquals("PENDING_PAYMENT", orderRepository.findById(order.getId()).orElseThrow().getStatus());
+
+        assertEquals("CAPTURED", capture(payment, ",\"amount\":200000,\"currency\":\"UZS\"").status());
+    }
+
+    @Test
+    @DisplayName("Scenario 14: Unavailable providers are rejected instead of falling back to the sandbox")
+    void testUnknownProviderRejected() {
+        UserEntity seller = createSyntheticUser("+99893777");
+        UserEntity buyer = createSyntheticUser("+99893888");
+        OrderEntity order = createPendingInputOrder(buyer, seller, "50000.00");
+
+        for (String provider : List.of("PAYME", "CLICK", "NO_SUCH_PROVIDER")) {
+            assertThrows(BusinessConflictException.class, () -> paymentService.initiatePayment(
+                    new InitiatePaymentRequest(order.getId(), provider), buyer.getId(), null));
+            String payload = "{}";
+            assertThrows(BusinessConflictException.class, () -> paymentService.processWebhook(
+                    provider, payload, sandboxGateway.generateSignature(payload), null));
+        }
+        assertTrue(paymentRepository.findByOrderIdOrderByCreatedAtDesc(order.getId()).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Scenario 15: Reconciling a payment past its window stores EXPIRED")
+    void testReconcileExpiredPayment() {
+        UserEntity seller = createSyntheticUser("+99893999");
+        UserEntity buyer = createSyntheticUser("+99894111");
+        OrderEntity order = createPendingInputOrder(buyer, seller, "70000.00");
+        PaymentEntity payment = paymentRepository.saveAndFlush(new PaymentEntity(
+                UUID.randomUUID(), order.getId(), buyer.getId(), "PI-EXP-" + UUID.randomUUID(), "MOCK_SANDBOX",
+                new BigDecimal("70000.00"), "UZS", "PENDING_PROVIDER", null, Instant.now().minus(Duration.ofHours(1))
+        ));
+
+        assertEquals("EXPIRED", paymentService.reconcilePaymentStatus(payment.getId(), buyer.getId()).status());
+        assertEquals("EXPIRED", paymentRepository.findById(payment.getId()).orElseThrow().getStatus());
+    }
+
+    @Test
+    @DisplayName("Scenario 16: Sandbox capture simulation requires an authenticated participant")
+    void testSimulationRequiresUser() {
+        UserEntity seller = createSyntheticUser("+99894222");
+        UserEntity buyer = createSyntheticUser("+99894333");
+        OrderEntity order = createPendingInputOrder(buyer, seller, "60000.00");
+        PaymentDetailDto payment = paymentService.initiatePayment(
+                new InitiatePaymentRequest(order.getId(), "MOCK_SANDBOX"), buyer.getId(), null);
+
+        assertThrows(AccessDeniedException.class, () -> paymentService.simulateSandboxCapture(
+                new SimulatePaymentCaptureRequest(payment.id(), null, true, null), null));
+    }
 }

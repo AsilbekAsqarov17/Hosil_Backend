@@ -2,6 +2,7 @@ package uz.hosil.platform.logistics.service;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
@@ -56,6 +57,13 @@ public class EquipmentLeasingService {
             "SUBMITTED", "UNDER_REVIEW", "ADDITIONAL_INFO_REQUESTED", "APPROVED", "CONTRACT_PENDING"
     );
 
+    private static final Set<String> DECIDABLE_APPLICATION_STATUSES = Set.of(
+            "SUBMITTED", "UNDER_REVIEW", "ADDITIONAL_INFO_REQUESTED"
+    );
+
+    /** Application statuses that hold the equipment reservation. */
+    private static final Set<String> RESERVING_APPLICATION_STATUSES = Set.of("APPROVED", "CONTRACT_PENDING");
+
     private static final Set<String> ACTIVE_CONTRACT_STATUSES = Set.of(
             "PENDING_SIGNATURE", "ACTIVE"
     );
@@ -73,14 +81,15 @@ public class EquipmentLeasingService {
             LeasingApplicationStatusHistoryRepository historyRepository,
             LeasingContractRepository contractRepository,
             LeasingRepaymentScheduleRepository repaymentRepository,
-            LeasingPartnerPort partnerPort
+            ObjectProvider<LeasingPartnerPort> partnerPortProvider
     ) {
         this.equipmentRepository = equipmentRepository;
         this.applicationRepository = applicationRepository;
         this.historyRepository = historyRepository;
         this.contractRepository = contractRepository;
         this.repaymentRepository = repaymentRepository;
-        this.partnerPort = partnerPort;
+        // Absent when no financing partner is configured; applications then wait in UNDER_REVIEW
+        this.partnerPort = partnerPortProvider.getIfAvailable();
     }
 
     // =========================================================================
@@ -253,6 +262,14 @@ public class EquipmentLeasingService {
     }
 
     private void forwardToPartnerUnderwriting(LeasingApplicationEntity app, EquipmentListingEntity equipment) {
+        if (partnerPort == null) {
+            log.warn("No leasing partner configured; application {} queued for review", app.getApplicationNumber());
+            app.setStatus("UNDER_REVIEW");
+            app.setReviewNotes("Ariza koʻrib chiqish navbatiga qoʻyildi");
+            applicationRepository.save(app);
+            recordStatusHistory(app.getId(), "SUBMITTED", "UNDER_REVIEW", null, "SYSTEM", "Hamkor bank ulanmagan, ariza navbatda");
+            return;
+        }
         try {
             PartnerSubmissionRequest partnerReq = new PartnerSubmissionRequest(
                     app.getId(),
@@ -285,15 +302,27 @@ public class EquipmentLeasingService {
             UUID callerUserId,
             boolean isAdmin
     ) {
+        if (!isAdmin) {
+            log.warn("Blocked leasing decision attempt: applicationId={}, caller={}", applicationId, callerUserId);
+            throw new AccessDeniedException("Ariza qarorini faqat vakolatli administrator boshqara oladi");
+        }
+        if (partnerPort == null) {
+            throw new BusinessConflictException("Hamkor bank ulanmagan, qaror qabul qilib boʻlmaydi");
+        }
+
         LeasingApplicationEntity app = applicationRepository.findByIdForUpdate(applicationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Ariza topilmadi: " + applicationId));
 
-        if (!isAdmin && !app.getApplicantUserId().equals(callerUserId)) {
-            throw new AccessDeniedException("Ariza qarorini faqat vakolatli administrator boshqara oladi");
+        if (!DECIDABLE_APPLICATION_STATUSES.contains(app.getStatus())) {
+            throw new BusinessConflictException("Ushbu holatdagi ariza boʻyicha qaror qabul qilib boʻlmaydi: " + app.getStatus());
         }
 
         EquipmentListingEntity equipment = equipmentRepository.findByIdForUpdate(app.getEquipmentId())
                 .orElseThrow(() -> new ResourceNotFoundException("Texnika topilmadi: " + app.getEquipmentId()));
+
+        if (!"AVAILABLE".equalsIgnoreCase(equipment.getAvailabilityStatus())) {
+            throw new BusinessConflictException("Ushbu texnika boshqa ariza uchun band qilingan (Holat: " + equipment.getAvailabilityStatus() + ")");
+        }
 
         if (overrideRequest != null && overrideRequest.decision() != null) {
             if (partnerPort instanceof MockSandboxLeasingPartnerGateway sandbox) {
@@ -420,10 +449,14 @@ public class EquipmentLeasingService {
         app.setStatus("WITHDRAWN");
         app.setRejectionReason(request != null && request.reason() != null ? request.reason() : "Ariza muallifi tomonidan bekor qilindi");
 
-        // Release reserved equipment if applicable
+        // Release the equipment only if this application held the reservation and nobody else holds it
         EquipmentListingEntity equipment = equipmentRepository.findByIdForUpdate(app.getEquipmentId())
                 .orElse(null);
-        if (equipment != null && "RESERVED".equalsIgnoreCase(equipment.getAvailabilityStatus())) {
+        if (equipment != null
+                && "APPROVED".equals(fromStatus)
+                && "RESERVED".equalsIgnoreCase(equipment.getAvailabilityStatus())
+                && !applicationRepository.existsByEquipmentIdAndStatusInAndIdNot(
+                        equipment.getId(), RESERVING_APPLICATION_STATUSES, app.getId())) {
             equipment.setAvailabilityStatus("AVAILABLE");
             equipmentRepository.save(equipment);
         }

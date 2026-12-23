@@ -24,6 +24,7 @@ import uz.hosil.platform.marketplace.web.InitiatePaymentRequest;
 import uz.hosil.platform.marketplace.web.PaymentDetailDto;
 import uz.hosil.platform.marketplace.web.PaymentWebhookResult;
 import uz.hosil.platform.marketplace.web.SimulatePaymentCaptureRequest;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 
@@ -63,7 +64,7 @@ public class PaymentService {
             OrderRepository orderRepository,
             OrderStatusHistoryRepository orderStatusHistoryRepository,
             InventoryReservationRepository inventoryReservationRepository,
-            List<PaymentGatewayPort> gatewayPortList,
+            ObjectProvider<PaymentGatewayPort> gatewayPortProvider,
             ObjectMapper objectMapper,
             Environment environment,
             @Value("${hosil.payment.sandbox.simulation-enabled:true}") boolean simulationEnabled
@@ -74,9 +75,7 @@ public class PaymentService {
         this.orderStatusHistoryRepository = orderStatusHistoryRepository;
         this.inventoryReservationRepository = inventoryReservationRepository;
         this.gatewayPorts = new HashMap<>();
-        for (PaymentGatewayPort port : gatewayPortList) {
-            this.gatewayPorts.put(port.getProviderName().toUpperCase(), port);
-        }
+        gatewayPortProvider.forEach(port -> this.gatewayPorts.put(port.getProviderName().toUpperCase(), port));
         this.objectMapper = objectMapper;
         this.environment = environment;
         this.simulationEnabled = simulationEnabled;
@@ -135,15 +134,7 @@ public class PaymentService {
         }
 
         // Step 7: Resolve Gateway Port
-        String providerKey = request.providerName().trim().toUpperCase();
-        PaymentGatewayPort gateway = gatewayPorts.get(providerKey);
-        if (gateway == null) {
-            log.warn("Unknown payment provider '{}', falling back to MOCK_SANDBOX", providerKey);
-            gateway = gatewayPorts.get(MockSandboxPaymentGateway.PROVIDER_NAME);
-            if (gateway == null) {
-                throw new BusinessConflictException("Toʻlov tizimi qoʻllab-quvvatlanmaydi: " + providerKey);
-            }
-        }
+        PaymentGatewayPort gateway = resolveGateway(request.providerName());
 
         // Step 8: Build and Persist Payment Attempt
         UUID paymentId = UUID.randomUUID();
@@ -199,14 +190,7 @@ public class PaymentService {
         log.info("Processing payment webhook: provider={}, externalEventId={}", providerName, externalEventId);
 
         // Step 1: Resolve Gateway Adapter
-        String providerKey = providerName != null ? providerName.trim().toUpperCase() : MockSandboxPaymentGateway.PROVIDER_NAME;
-        PaymentGatewayPort gateway = gatewayPorts.get(providerKey);
-        if (gateway == null) {
-            gateway = gatewayPorts.get(MockSandboxPaymentGateway.PROVIDER_NAME);
-            if (gateway == null) {
-                throw new BusinessConflictException("Nomaʼlum toʻlov provayderi: " + providerName);
-            }
-        }
+        PaymentGatewayPort gateway = resolveGateway(providerName);
 
         // Step 2: Webhook Idempotency Check (PAY-004)
         if (externalEventId != null && !externalEventId.isBlank()) {
@@ -220,7 +204,7 @@ public class PaymentService {
         // Step 3: Cryptographic Signature Verification
         boolean isValidSignature = gateway.verifySignature(rawPayload, signatureHeader);
         if (!isValidSignature) {
-            log.warn("Payment webhook signature verification failed for provider: {}", providerKey);
+            log.warn("Payment webhook signature verification failed for provider: {}", gateway.getProviderName());
             throw new InvalidPaymentSignatureException("Toʻlov imzosi notoʻgʻri yoki buzilgan");
         }
 
@@ -251,7 +235,16 @@ public class PaymentService {
             throw new BusinessConflictException("Webhook payloadida paymentIntentReference yoki paymentId mavjud emas");
         }
 
+        // A webhook may only settle payments that were initiated with the same provider
+        if (!gateway.getProviderName().equalsIgnoreCase(payment.getProviderName())) {
+            throw new BusinessConflictException("Toʻlov boshqa provayderga tegishli: " + payment.getProviderName());
+        }
+
         // Step 6: Idempotent Check on Payment State
+        if (isRefundState(payment.getStatus())) {
+            log.info("Payment {} is already in {} status, acknowledging without side effects", payment.getId(), payment.getStatus());
+            return new PaymentWebhookResult(false, payment.getId(), payment.getStatus(), "Toʻlov qabul qilingan, mablagʻ qaytarilishi kerak");
+        }
         if ("CAPTURED".equals(payment.getStatus())) {
             log.info("Payment {} is already in terminal CAPTURED status, returning idempotent confirmation", payment.getId());
             return new PaymentWebhookResult(true, payment.getId(), payment.getStatus(), "Toʻlov allaqachon muvaffaqiyatli qabul qilingan");
@@ -261,71 +254,18 @@ public class PaymentService {
 
         // Step 7: Handle Terminal Capture Transition
         if ("CAPTURED".equals(status) || "SUCCESS".equals(status)) {
-            payment.setStatus("CAPTURED");
-            payment.setConfirmedAt(Instant.now());
-            if (providerTxId != null && !providerTxId.isBlank()) {
-                payment.setProviderTransactionId(providerTxId.trim());
-            }
-            paymentRepository.save(payment);
+            verifyCapturedAmount(payment, jsonNode);
 
-            // Level 2: Reconcile Associated Order Status
-            OrderEntity order = orderRepository.findByIdForUpdate(payment.getOrderId())
-                    .orElseThrow(() -> new ResourceNotFoundException("Buyurtma topilmadi: " + payment.getOrderId()));
-
-            String priorOrderStatus = order.getStatus();
-            String newOrderStatus;
-
-            if ("INPUT_DIRECT_CHECKOUT".equals(order.getOrderFlowType())) {
-                // Input direct checkout: PENDING_PAYMENT -> CONFIRMED
-                newOrderStatus = "CONFIRMED";
-                order.setStatus(newOrderStatus);
-                order.setConfirmedAt(Instant.now());
-            } else {
-                // Wholesale harvest order: CONFIRMED -> PROCESSING
-                newOrderStatus = "PROCESSING";
-                order.setStatus(newOrderStatus);
-            }
-            orderRepository.save(order);
-
-            // Record Order Status Audit Trail
-            OrderStatusHistoryEntity history = new OrderStatusHistoryEntity(
-                    UUID.randomUUID(),
-                    order.getId(),
-                    priorOrderStatus,
-                    newOrderStatus,
-                    null,
-                    "PAYMENT_GATEWAY",
+            boolean orderSettled = applyCapture(
+                    payment, providerTxId, "PAYMENT_CAPTURED", null, "PAYMENT_GATEWAY",
                     String.format("Toʻlov tasdiqlandi (Provayder: %s, Ref: %s)",
-                            payment.getProviderName(), payment.getPaymentIntentReference())
+                            payment.getProviderName(), payment.getPaymentIntentReference()),
+                    rawPayload, externalEventId
             );
-            orderStatusHistoryRepository.save(history);
-
-            // Confirm Active Inventory Reservation
-            Optional<InventoryReservationEntity> reservationOpt = inventoryReservationRepository.findByOrderId(order.getId());
-            reservationOpt.ifPresent(reservation -> {
-                if ("ACTIVE".equals(reservation.getStatus())) {
-                    reservation.setStatus("CONFIRMED_SOLD");
-                    inventoryReservationRepository.save(reservation);
-                    log.info("Confirmed inventory reservation {} for order {}", reservation.getId(), order.getId());
-                }
-            });
-
-            // Append Payment Event Log with Sanitized Payload
-            PaymentEventEntity event = new PaymentEventEntity(
-                    UUID.randomUUID(),
-                    payment.getId(),
-                    "PAYMENT_CAPTURED",
-                    priorPaymentStatus,
-                    "CAPTURED",
-                    PaymentPayloadSanitizer.sanitize(rawPayload),
-                    externalEventId,
-                    true
-            );
-            paymentEventRepository.save(event);
-
-            log.info("Payment captured successfully: paymentId={}, orderId={}, newOrderStatus={}",
-                    payment.getId(), order.getId(), newOrderStatus);
-
+            if (!orderSettled) {
+                return new PaymentWebhookResult(false, payment.getId(), payment.getStatus(),
+                        "Toʻlov qabul qilindi, lekin buyurtma toʻlov kutmayapti. Mablagʻ qaytarilishi kerak");
+            }
             return new PaymentWebhookResult(true, payment.getId(), "CAPTURED", "Toʻlov muvaffaqiyatli qabul qilindi");
 
         } else if ("FAILED".equals(status)) {
@@ -374,6 +314,127 @@ public class PaymentService {
         }
     }
 
+    /**
+     * Resolves the adapter for exactly the requested provider. Unknown or unavailable providers are
+     * rejected; they must never be substituted by the sandbox adapter.
+     */
+    private PaymentGatewayPort resolveGateway(String providerName) {
+        String providerKey = providerName != null ? providerName.trim().toUpperCase() : "";
+        PaymentGatewayPort gateway = gatewayPorts.get(providerKey);
+        boolean sandboxInProduction = MockSandboxPaymentGateway.PROVIDER_NAME.equals(providerKey) && isProductionEnvironment();
+        if (gateway == null || sandboxInProduction) {
+            log.warn("Rejected unavailable payment provider '{}'", providerKey);
+            throw new BusinessConflictException("Toʻlov tizimi qoʻllab-quvvatlanmaydi: " + providerKey);
+        }
+        return gateway;
+    }
+
+    /**
+     * Rejects captures whose amount or currency differs from the initiated payment.
+     * Only the sandbox may omit the amount.
+     */
+    private void verifyCapturedAmount(PaymentEntity payment, JsonNode payload) {
+        JsonNode amountNode = payload.path("amount");
+        if (amountNode.isMissingNode() || amountNode.isNull()) {
+            if (MockSandboxPaymentGateway.PROVIDER_NAME.equalsIgnoreCase(payment.getProviderName())) {
+                return;
+            }
+            throw new BusinessConflictException("Webhook payloadida toʻlov summasi mavjud emas");
+        }
+
+        BigDecimal capturedAmount;
+        try {
+            capturedAmount = new BigDecimal(amountNode.asText().trim());
+        } catch (NumberFormatException ex) {
+            throw new BusinessConflictException("Webhook payloadidagi toʻlov summasi yaroqsiz");
+        }
+        String currency = payload.path("currency").asText(payment.getCurrency());
+        if (capturedAmount.compareTo(payment.getAmount()) != 0 || !payment.getCurrency().equalsIgnoreCase(currency)) {
+            log.error("Payment amount mismatch: paymentId={}, expected={} {}, received={} {}",
+                    payment.getId(), payment.getAmount(), payment.getCurrency(), capturedAmount, currency);
+            throw new BusinessConflictException("Toʻlov summasi buyurtma summasiga mos kelmaydi");
+        }
+    }
+
+    /**
+     * Records money received from the provider and settles the order if it is still awaiting payment.
+     * If the order was cancelled, expired or already paid, the order and its stock are left untouched
+     * and the payment is marked REFUND_REQUIRED.
+     *
+     * @return true if the order was settled, false if the money has to be refunded
+     */
+    private boolean applyCapture(
+            PaymentEntity payment,
+            String providerTransactionId,
+            String eventType,
+            UUID actorUserId,
+            String actorRole,
+            String historyNote,
+            String eventPayload,
+            String externalEventId
+    ) {
+        OrderEntity order = orderRepository.findByIdForUpdate(payment.getOrderId())
+                .orElseThrow(() -> new ResourceNotFoundException("Buyurtma topilmadi: " + payment.getOrderId()));
+
+        String priorPaymentStatus = payment.getStatus();
+        String priorOrderStatus = order.getStatus();
+        boolean inputCheckout = "INPUT_DIRECT_CHECKOUT".equals(order.getOrderFlowType());
+        boolean orderPayable = inputCheckout
+                ? "PENDING_PAYMENT".equals(priorOrderStatus)
+                : "CONFIRMED".equals(priorOrderStatus);
+
+        payment.setConfirmedAt(Instant.now());
+        if (providerTransactionId != null && !providerTransactionId.isBlank()) {
+            payment.setProviderTransactionId(providerTransactionId.trim());
+        }
+
+        if (orderPayable) {
+            payment.setStatus("CAPTURED");
+            payment.setFailureReason(null);
+
+            // Input direct checkout: PENDING_PAYMENT -> CONFIRMED. Wholesale harvest: CONFIRMED -> PROCESSING
+            String newOrderStatus = inputCheckout ? "CONFIRMED" : "PROCESSING";
+            order.setStatus(newOrderStatus);
+            if (inputCheckout) {
+                order.setConfirmedAt(Instant.now());
+            }
+            orderRepository.save(order);
+
+            orderStatusHistoryRepository.save(new OrderStatusHistoryEntity(
+                    UUID.randomUUID(), order.getId(), priorOrderStatus, newOrderStatus, actorUserId, actorRole, historyNote
+            ));
+
+            for (InventoryReservationEntity reservation : inventoryReservationRepository.findAllByOrderIdAndStatus(order.getId(), "ACTIVE")) {
+                reservation.setStatus("CONFIRMED_SOLD");
+                inventoryReservationRepository.save(reservation);
+                log.info("Confirmed inventory reservation {} for order {}", reservation.getId(), order.getId());
+            }
+            log.info("Payment captured: paymentId={}, orderId={}, newOrderStatus={}", payment.getId(), order.getId(), newOrderStatus);
+        } else {
+            payment.setStatus("REFUND_REQUIRED");
+            payment.setFailureReason("Buyurtma toʻlov kutmayapti (holati: " + priorOrderStatus + "), mablagʻ qaytarilishi kerak");
+            log.error("[REFUND_REQUIRED] Payment {} was captured but order {} is in status {}",
+                    payment.getId(), order.getId(), priorOrderStatus);
+        }
+        paymentRepository.save(payment);
+
+        paymentEventRepository.save(new PaymentEventEntity(
+                UUID.randomUUID(),
+                payment.getId(),
+                orderPayable ? eventType : "PAYMENT_REFUND_REQUIRED",
+                priorPaymentStatus,
+                payment.getStatus(),
+                PaymentPayloadSanitizer.sanitize(eventPayload),
+                externalEventId,
+                true
+        ));
+        return orderPayable;
+    }
+
+    private static boolean isRefundState(String status) {
+        return "REFUND_REQUIRED".equals(status) || "REFUNDED".equals(status);
+    }
+
     private boolean isProductionEnvironment() {
         List<String> activeProfiles = Arrays.asList(environment.getActiveProfiles());
         return activeProfiles.contains("prod") || activeProfiles.contains("production");
@@ -405,7 +466,10 @@ public class PaymentService {
         }
 
         // IDOR Check: Only the order buyer or seller or admin can trigger sandbox simulation
-        if (requestingUserId != null && !payment.getBuyerUserId().equals(requestingUserId)) {
+        if (requestingUserId == null) {
+            throw new AccessDeniedException("Simulyatsiya uchun avtorizatsiya talab etiladi");
+        }
+        if (!payment.getBuyerUserId().equals(requestingUserId)) {
             OrderEntity order = orderRepository.findById(payment.getOrderId()).orElse(null);
             if (order == null || !order.getSellerUserId().equals(requestingUserId)) {
                 throw new AccessDeniedException("Simulyatsiyani faqat buyurtma ishtirokchisi amalga oshirishi mumkin");
@@ -449,7 +513,8 @@ public class PaymentService {
             return PaymentDetailDto.fromEntity(payment);
         }
 
-        if ("CANCELLED".equals(payment.getStatus()) || "FAILED".equals(payment.getStatus())) {
+        if ("CANCELLED".equals(payment.getStatus()) || "FAILED".equals(payment.getStatus())
+                || "EXPIRED".equals(payment.getStatus()) || isRefundState(payment.getStatus())) {
             log.info("Reconciliation hit: payment {} is already in terminal {} state", payment.getId(), payment.getStatus());
             return PaymentDetailDto.fromEntity(payment);
         }
@@ -467,59 +532,12 @@ public class PaymentService {
         String priorStatus = payment.getStatus();
 
         if ("CAPTURED".equals(statusResult.status())) {
-            payment.setStatus("CAPTURED");
-            payment.setConfirmedAt(Instant.now());
-            if (statusResult.providerTransactionId() != null && !statusResult.providerTransactionId().isBlank()) {
-                payment.setProviderTransactionId(statusResult.providerTransactionId());
-            }
-            paymentRepository.save(payment);
-
-            // Reconcile order status
-            OrderEntity order = orderRepository.findByIdForUpdate(payment.getOrderId())
-                    .orElseThrow(() -> new ResourceNotFoundException("Buyurtma topilmadi: " + payment.getOrderId()));
-
-            String priorOrderStatus = order.getStatus();
-            String newOrderStatus;
-            if ("INPUT_DIRECT_CHECKOUT".equals(order.getOrderFlowType())) {
-                newOrderStatus = "CONFIRMED";
-                order.setStatus(newOrderStatus);
-                order.setConfirmedAt(Instant.now());
-            } else {
-                newOrderStatus = "PROCESSING";
-                order.setStatus(newOrderStatus);
-            }
-            orderRepository.save(order);
-
-            OrderStatusHistoryEntity history = new OrderStatusHistoryEntity(
-                    UUID.randomUUID(),
-                    order.getId(),
-                    priorOrderStatus,
-                    newOrderStatus,
-                    requestingUserId,
-                    "PAYMENT_RECONCILIATION",
-                    String.format("Toʻlov holati muvaffaqiyatli sinxronlashtirildi (Ref: %s)", payment.getPaymentIntentReference())
+            applyCapture(
+                    payment, statusResult.providerTransactionId(), "PAYMENT_RECONCILED", requestingUserId, "PAYMENT_RECONCILIATION",
+                    String.format("Toʻlov holati muvaffaqiyatli sinxronlashtirildi (Ref: %s)", payment.getPaymentIntentReference()),
+                    String.format("{\"reconciliationResult\":\"CAPTURED\",\"providerTxId\":\"%s\"}", statusResult.providerTransactionId()),
+                    "RECONCILE-" + UUID.randomUUID().toString().substring(0, 8)
             );
-            orderStatusHistoryRepository.save(history);
-
-            inventoryReservationRepository.findByOrderId(order.getId()).ifPresent(reservation -> {
-                if ("ACTIVE".equals(reservation.getStatus())) {
-                    reservation.setStatus("CONFIRMED_SOLD");
-                    inventoryReservationRepository.save(reservation);
-                    log.info("Confirmed inventory reservation {} for order {}", reservation.getId(), order.getId());
-                }
-            });
-
-            PaymentEventEntity event = new PaymentEventEntity(
-                    UUID.randomUUID(),
-                    payment.getId(),
-                    "PAYMENT_RECONCILED",
-                    priorStatus,
-                    "CAPTURED",
-                    PaymentPayloadSanitizer.sanitize(String.format("{\"reconciliationResult\":\"CAPTURED\",\"providerTxId\":\"%s\"}", statusResult.providerTransactionId())),
-                    "RECONCILE-" + UUID.randomUUID().toString().substring(0, 8),
-                    true
-            );
-            paymentEventRepository.save(event);
 
         } else if ("FAILED".equals(statusResult.status())) {
             payment.setStatus("FAILED");
@@ -570,7 +588,7 @@ public class PaymentService {
             validateUserAccessToPayment(payment, requestingUserId);
         }
 
-        if ("CAPTURED".equals(payment.getStatus())) {
+        if ("CAPTURED".equals(payment.getStatus()) || isRefundState(payment.getStatus())) {
             throw new BusinessConflictException("Muvaffaqiyatli toʻlangan toʻlovni bekor qilib boʻlmaydi");
         }
 

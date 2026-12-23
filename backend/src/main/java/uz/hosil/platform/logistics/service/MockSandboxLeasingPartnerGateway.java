@@ -3,6 +3,7 @@ package uz.hosil.platform.logistics.service;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -15,6 +16,7 @@ import java.util.UUID;
  * In strict compliance with PRD LEASE-004 and DEC-013, all decisions are marked is_simulated=true.
  */
 @Component
+@ConditionalOnProperty(name = "hosil.logistics.leasing.sandbox.enabled", havingValue = "true", matchIfMissing = true)
 public class MockSandboxLeasingPartnerGateway implements LeasingPartnerPort {
 
     private static final Logger log = LoggerFactory.getLogger(MockSandboxLeasingPartnerGateway.class);

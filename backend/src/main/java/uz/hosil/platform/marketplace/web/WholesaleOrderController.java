@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import uz.hosil.platform.common.security.UserPrincipal;
+import uz.hosil.platform.marketplace.service.OrderFulfilmentService;
 import uz.hosil.platform.marketplace.service.WholesaleOrderService;
 
 import java.util.List;
@@ -29,9 +30,11 @@ import java.util.UUID;
 public class WholesaleOrderController {
 
     private final WholesaleOrderService orderService;
+    private final OrderFulfilmentService fulfilmentService;
 
-    public WholesaleOrderController(WholesaleOrderService orderService) {
+    public WholesaleOrderController(WholesaleOrderService orderService, OrderFulfilmentService fulfilmentService) {
         this.orderService = orderService;
+        this.fulfilmentService = fulfilmentService;
     }
 
     /**
@@ -127,6 +130,18 @@ public class WholesaleOrderController {
         String reason = request != null ? request.reason() : null;
         OrderDetailDto detail = orderService.cancelOrder(orderId, reason, principal.userId());
         return ResponseEntity.ok(detail);
+    }
+
+    /**
+     * Buyer confirms receipt of a paid order (wholesale or input), transitioning it to COMPLETED.
+     */
+    @PostMapping("/{orderId}/complete")
+    public ResponseEntity<OrderDetailDto> completeOrder(
+            @PathVariable UUID orderId,
+            @AuthenticationPrincipal UserPrincipal principal
+    ) {
+        fulfilmentService.confirmReceipt(orderId, principal.userId());
+        return ResponseEntity.ok(orderService.getOrderDetail(orderId, principal.userId()));
     }
 
     /**

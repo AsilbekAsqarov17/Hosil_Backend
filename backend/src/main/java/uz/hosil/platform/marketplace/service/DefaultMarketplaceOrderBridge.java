@@ -28,15 +28,24 @@ public class DefaultMarketplaceOrderBridge implements MarketplaceOrderBridge {
     private final OrderRepository orderRepository;
     private final OrderItemRepository orderItemRepository;
     private final HarvestListingRepository harvestListingRepository;
+    private final OrderFulfilmentService orderFulfilmentService;
 
     public DefaultMarketplaceOrderBridge(
             OrderRepository orderRepository,
             OrderItemRepository orderItemRepository,
-            HarvestListingRepository harvestListingRepository
+            HarvestListingRepository harvestListingRepository,
+            OrderFulfilmentService orderFulfilmentService
     ) {
         this.orderRepository = orderRepository;
         this.orderItemRepository = orderItemRepository;
         this.harvestListingRepository = harvestListingRepository;
+        this.orderFulfilmentService = orderFulfilmentService;
+    }
+
+    @Override
+    @Transactional
+    public void markOrderDispatched(UUID orderId, UUID actorUserId, String actorRole) {
+        orderFulfilmentService.markDispatched(orderId, actorUserId, actorRole);
     }
 
     @Override

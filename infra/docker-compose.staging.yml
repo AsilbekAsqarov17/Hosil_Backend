@@ -41,6 +41,11 @@ services:
       POSTGRES_PASSWORD: ${STAGING_POSTGRES_PASSWORD:-hosil_staging_secret}
       HOSIL_JWT_SECRET: ${STAGING_JWT_SECRET:-staging_jwt_secret_must_be_at_least_256_bits_long_for_hmac_sha256}
       HOSIL_OTP_SECRET: ${STAGING_OTP_SECRET:-staging_otp_hmac_secret_must_be_at_least_256_bits_long}
+      # Login codes are delivered by the Telegram bot; without a token nobody can log in to staging
+      HOSIL_OTP_DELIVERY_PROVIDER: ${STAGING_OTP_DELIVERY_PROVIDER:-TELEGRAM}
+      HOSIL_BOT_TOKEN: ${STAGING_BOT_TOKEN:?Set STAGING_BOT_TOKEN to the Telegram bot token}
+      HOSIL_BOT_USERNAME: ${STAGING_BOT_USERNAME:-hosil_authentication_bot}
+      HOSIL_TELEGRAM_POLLING_ENABLED: ${STAGING_TELEGRAM_POLLING_ENABLED:-true}
       HOSIL_PAYMENT_SANDBOX_ENABLED: "true"
       HOSIL_PAYMENT_SANDBOX_SIMULATION_ENABLED: "true"
       HOSIL_PAYMENT_SANDBOX_SECRET: ${STAGING_PAYMENT_SANDBOX_SECRET:-staging_payment_sandbox_secret_2026}

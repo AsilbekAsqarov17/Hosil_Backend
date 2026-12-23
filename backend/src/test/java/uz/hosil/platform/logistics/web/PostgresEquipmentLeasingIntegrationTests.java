@@ -648,4 +648,69 @@ public class PostgresEquipmentLeasingIntegrationTests {
         mockMvc.perform(get("/api/v1/logistics/leasing/contracts/" + UUID.randomUUID()))
                 .andExpect(status().isUnauthorized());
     }
+
+    private LeasingApplicationDto apply(EquipmentListingEntity tractor, String token, boolean draft, String downPayment) throws Exception {
+        SubmitLeasingApplicationRequest req = new SubmitLeasingApplicationRequest(
+                tractor.getId(), null, "FERMER", "Sinov Arizachi", "+998911234567", 24,
+                new BigDecimal(downPayment), "Sinov", "idemp-reg-" + UUID.randomUUID()
+        );
+        MvcResult res = mockMvc.perform(post("/api/v1/logistics/leasing/applications" + (draft ? "/draft" : ""))
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(req)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        return objectMapper.readValue(res.getResponse().getContentAsString(), LeasingApplicationDto.class);
+    }
+
+    private org.springframework.test.web.servlet.ResultActions decide(UUID applicationId, String token) throws Exception {
+        return mockMvc.perform(post("/api/v1/logistics/leasing/applications/" + applicationId + "/simulate-decision")
+                .header("Authorization", "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"decision\":\"APPROVED\"}"));
+    }
+
+    @Test
+    @DisplayName("Scenario 11: Applicants cannot decide their own application; admins can, but only while it is undecided")
+    void testDecisionIsAdminOnly() throws Exception {
+        String adminToken = jwtTokenProvider.generateAccessToken(
+                supplierUser.getId(), supplierUser.getPhoneNumber(), List.of("ADMINISTRATOR"));
+        EquipmentListingEntity tractor = createSampleTractor("Belarus (Qaror)", new BigDecimal("200000000.00"));
+
+        sandboxGateway.setSimulatedNetworkFailure(true);
+        LeasingApplicationDto pending = apply(tractor, farmerToken, false, "60000000.00");
+        sandboxGateway.reset();
+        assertEquals("UNDER_REVIEW", pending.status());
+
+        decide(pending.id(), farmerToken).andExpect(status().isForbidden());
+        assertEquals("AVAILABLE", equipmentRepository.findById(tractor.getId()).orElseThrow().getAvailabilityStatus());
+
+        decide(pending.id(), adminToken).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("APPROVED"));
+        decide(pending.id(), adminToken).andExpect(status().isConflict());
+
+        // A rejected application cannot be flipped to approved
+        EquipmentListingEntity other = createSampleTractor("Belarus (Rad)", new BigDecimal("200000000.00"));
+        LeasingApplicationDto rejected = apply(other, farmerToken, false, "1000000.00");
+        assertEquals("REJECTED", rejected.status());
+        decide(rejected.id(), adminToken).andExpect(status().isConflict());
+    }
+
+    @Test
+    @DisplayName("Scenario 12: Withdrawing releases equipment only for the application holding the reservation")
+    void testWithdrawalDoesNotReleaseOthersReservation() throws Exception {
+        EquipmentListingEntity tractor = createSampleTractor("Belarus (Band)", new BigDecimal("200000000.00"));
+        LeasingApplicationDto strangerDraft = apply(tractor, strangerToken, true, "60000000.00");
+        LeasingApplicationDto approved = apply(tractor, farmerToken, false, "60000000.00");
+        assertEquals("APPROVED", approved.status());
+
+        mockMvc.perform(post("/api/v1/logistics/leasing/applications/" + strangerDraft.id() + "/withdraw")
+                        .header("Authorization", "Bearer " + strangerToken))
+                .andExpect(status().isOk());
+        assertEquals("RESERVED", equipmentRepository.findById(tractor.getId()).orElseThrow().getAvailabilityStatus());
+
+        mockMvc.perform(post("/api/v1/logistics/leasing/applications/" + approved.id() + "/withdraw")
+                        .header("Authorization", "Bearer " + farmerToken))
+                .andExpect(status().isOk());
+        assertEquals("AVAILABLE", equipmentRepository.findById(tractor.getId()).orElseThrow().getAvailabilityStatus());
+    }
 }

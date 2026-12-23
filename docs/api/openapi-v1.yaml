@@ -1167,6 +1167,31 @@ paths:
         '409':
           $ref: '#/components/responses/ConflictError'
 
+  /market/orders/{orderId}/complete:
+    post:
+      summary: Confirm receipt and complete order
+      operationId: completeOrder
+      description: Buyer confirms receipt of a paid wholesale or input order, moving it to COMPLETED and making it eligible for reviews. Repeating the call is harmless.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdParam'
+      responses:
+        '200':
+          description: Order completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderDetailDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+
   /market/orders/{orderId}/history:
     get:
       summary: Get order status history

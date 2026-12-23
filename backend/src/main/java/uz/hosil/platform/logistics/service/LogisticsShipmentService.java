@@ -453,28 +453,10 @@ public class LogisticsShipmentService {
             throw new BusinessConflictException("Invalid shipment status transition from " + currentStatus + " to " + targetStatus);
         }
 
-        // Physical dispatch authorization safety gate (Milestone 6B.12.2):
-        // Physical dispatch (PICKED_UP) irreversibly transfers custody of produce/goods.
-        // For shipments associated with marketplace orders, seller confirmation (CONFIRMED) does NOT
-        // constitute verified financial clearance. Because DEC-007 (payment settlement) remains unresolved
-        // and no authoritative payment-verification or dispatch-authorization mechanism exists,
-        // physical dispatch transitions for order-linked shipments must fail closed.
+        // Pickup irreversibly transfers custody of the goods, so the marketplace only allows it for paid orders
         if ("PICKED_UP".equals(targetStatus) && entity.getOrderId() != null) {
-            LinkedOrderSummary order = marketplaceOrderBridge.findOrderForTransport(entity.getOrderId()).orElse(null);
-            if (order != null) {
-                if ("CANCELLED".equalsIgnoreCase(order.status())) {
-                    throw new BusinessConflictException("Cannot dispatch cargo (PICKED_UP) for cancelled order " + order.orderNumber());
-                }
-                if ("PENDING_PAYMENT".equalsIgnoreCase(order.status())) {
-                    throw new BusinessConflictException("Cannot dispatch cargo (PICKED_UP) for order " + order.orderNumber()
-                            + " with payment pending. Order must be financially cleared and authorized for dispatch before pickup.");
-                }
-                throw new BusinessConflictException("Cannot dispatch cargo (PICKED_UP) for order " + order.orderNumber()
-                        + ": order is in status " + order.status() + " which does not constitute verified financial clearance. "
-                        + "Physical dispatch authorization is blocked pending resolution of payment settlement (DEC-007).");
-            } else {
-                throw new BusinessConflictException("Cannot dispatch cargo for non-existent order " + entity.getOrderId());
-            }
+            marketplaceOrderBridge.markOrderDispatched(
+                    entity.getOrderId(), callerUserId, isAdmin ? "ADMINISTRATOR" : "CARRIER");
         }
 
         entity.setStatus(targetStatus);

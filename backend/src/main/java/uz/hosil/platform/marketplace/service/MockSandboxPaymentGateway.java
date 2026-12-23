@@ -3,6 +3,7 @@ package uz.hosil.platform.marketplace.service;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 import uz.hosil.platform.marketplace.domain.PaymentEntity;
 
@@ -19,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * Deterministic sandbox mock payment gateway adapter with constant-time HMAC-SHA256 verification (PAY-001, PAY-004).
  */
 @Component
+@ConditionalOnProperty(name = "hosil.payment.sandbox.enabled", havingValue = "true", matchIfMissing = true)
 public class MockSandboxPaymentGateway implements PaymentGatewayPort {
 
     private static final Logger log = LoggerFactory.getLogger(MockSandboxPaymentGateway.class);
